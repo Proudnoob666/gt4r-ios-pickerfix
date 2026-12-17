@@ -1,0 +1,102 @@
+name: Build GT4R iOS picker fix
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  ios:
+    runs-on: macos-15
+    timeout-minutes: 60
+    steps:
+      - name: Checkout upstream v0.2.1 (pinned)
+        uses: actions/checkout@v4
+        with:
+          repository: matt-pulsipher/GT4-revisited
+          ref: bc744068de0152f7cae3c53c7928900edaaaa641
+          submodules: recursive
+          persist-credentials: false
+      - name: Verify pinned engine and apply picker patch
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git -C engine/gt3r rev-parse HEAD)" = b38f1004f92eaca0849028dcfbe610ecea244d07
+          patch -p1 -t -N <<'PATCH'
+          --- a/engine/gt3r/src/platform/ios_files.cpp
+          +++ b/engine/gt3r/src/platform/ios_files.cpp
+          @@ -148,7 +148,9 @@
+                       std::string ext = pattern.substr(at, end - at);
+                       at = end + 1;
+                       if (ext.empty()) continue;
+          -            id type = ext == "*" ? send(cls("UTType"), "typeWithIdentifier:", ns_string("public.data"))
+          +            // A foreign emulator can classify an ISO under its own UTI. Let the app
+          +            // validate the selected file rather than relying on an extension-derived UTI.
+          +            id type = ext == "*" ? send(cls("UTType"), "typeWithIdentifier:", ns_string("public.item"))
+                                            : send(cls("UTType"), "typeWithFilenameExtension:", ns_string(ext));
+                       if (type) call(types, "addObject:", type);
+                   }
+          --- a/src/gt4r/app/app.cpp
+          +++ b/src/gt4r/app/app.cpp
+          @@ -363,8 +363,27 @@
+               }
+               if (scripted_) keep_pace_in_background();
+               if (recorder_) apply_sound(); // (no music in a recording)
+          -    if (disc_path.empty()) disc_path = config_.get("game", "disc").value_or("");
+          -    if (!disc_path.empty()) last_error_ = open_disc(disc_path);
+          +    if (disc_path.empty()) disc_path = config_.get("game", "disc").value_or("");
+          +#if defined(SDL_PLATFORM_IOS)
+          +    // First launch: a disc in our Documents needs no document picker or security-scoped URL.
+          +    // Use explicit names rather than guessing among multiple disc images.
+          +    if (disc_path.empty()) {
+          +        std::string dir = user_data_dir();
+          +        if (!dir.empty()) {
+          +            if (dir.back() != '/') dir += '/';
+          +            for (const char* name : {"gt4.iso", "gt4.chd"}) {
+          +                std::string candidate = dir + name;
+          +                SDL_PathInfo info{};
+          +                if (SDL_GetPathInfo(candidate.c_str(), &info) && info.type == SDL_PATHTYPE_FILE) {
+          +                    LOG_INFO("iOS: loading local disc %s", name);
+          +                    disc_path = std::move(candidate);
+          +                    break;
+          +                }
+          +            }
+          +        }
+          +    }
+          +#endif
+          +    if (!disc_path.empty()) last_error_ = open_disc(disc_path);
+               if (disc_) {
+                   push(make_hub_screen());
+                   if (!sweep_.empty()) push(make_sweep_screen(sweep_, sweep_out_.empty() ? std::string("sweep") : sweep_out_));
+          PATCH
+      - name: Configure iPhone release (unsigned)
+        run: |
+          cmake -S . -B build-ios -G Xcode \
+            -DCMAKE_SYSTEM_NAME=iOS \
+            -DCMAKE_OSX_SYSROOT=iphoneos \
+            -DCMAKE_OSX_DEPLOYMENT_TARGET=16.0 \
+            -DCMAKE_OSX_ARCHITECTURES=arm64 \
+            -DGT4R_IOS_TEAM= \
+            -DGT4R_VERSION_SUFFIX=-pickerfix
+      - name: Build
+        run: cmake --build build-ios --config Release --target gt4r -- -sdk iphoneos CODE_SIGNING_ALLOWED=NO
+      - name: Verify and package IPA
+        shell: bash
+        run: |
+          set -euo pipefail
+          APP="build-ios/Release-iphoneos/gt4r.app"
+          test -f "$APP/gt4r"
+          test "$(xcrun lipo -archs "$APP/gt4r")" = arm64
+          plutil -lint "$APP/Info.plist"
+          test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleSupportedPlatforms:0' "$APP/Info.plist")" = iPhoneOS
+          test "$(/usr/libexec/PlistBuddy -c 'Print :UIFileSharingEnabled' "$APP/Info.plist")" = true
+          mkdir -p dist/Payload
+          ditto "$APP" dist/Payload/gt4r.app
+          (cd dist && zip -qry GT4-revisited-iOS-0.2.1-pickerfix.ipa Payload)
+          unzip -tq dist/GT4-revisited-iOS-0.2.1-pickerfix.ipa
+          shasum -a 256 dist/GT4-revisited-iOS-0.2.1-pickerfix.ipa
+      - name: Upload unsigned IPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: GT4R-iOS-pickerfix
+          path: dist/GT4-revisited-iOS-0.2.1-pickerfix.ipa
+          if-no-files-found: error
+          retention-days: 7
